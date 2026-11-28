@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+engine/data/*.json
+engine/data/*.tmp
+
+# Node / Next.js
+studio/node_modules/
+studio/.next/
+studio/out/
+next-env.d.ts
+*.tsbuildinfo
+
+# Prep & Presentation Materials (local only — excluded from repository)
+docs/PITCH.md
+*PITCH*
+prep/
+slides/
+*.pptx
+*.key
+
+# Environment & OS
+.env
+.env.local
+.DS_Store
+Thumbs.db

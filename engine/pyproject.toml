@@ -1,0 +1,22 @@
+[project]
+name = "omnigraph-rag-engine"
+version = "1.0.0"
+description = "Verifiable 3-way Hybrid Retrieval (Dense + BM25 + Multi-hop Knowledge Graph) FastAPI Backend"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.8.0",
+    "pydantic-settings>=2.4.0",
+    "google-genai>=1.0.0",
+    "rank-bm25>=0.2.2",
+    "scikit-learn>=1.5.0",
+    "numpy>=1.26.0",
+    "networkx>=3.3",
+    "python-dotenv>=1.0.1",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
