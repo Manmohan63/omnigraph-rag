@@ -22,6 +22,9 @@ interface TopBarProps {
   onToggleStrictGrounding: () => void;
   multiAttrScoring: boolean;
   onToggleMultiAttrScoring: () => void;
+  traceDrawerOpen: boolean;
+  onToggleTraceDrawer: () => void;
+  traceCount: number;
   onLoadSampleCorpus: () => void;
 }
 
@@ -34,10 +37,14 @@ export function TopBar({
   onToggleStrictGrounding,
   multiAttrScoring,
   onToggleMultiAttrScoring,
+  traceDrawerOpen,
+  onToggleTraceDrawer,
+  traceCount,
   onLoadSampleCorpus,
 }: TopBarProps) {
   const docsCount = lastIngest?.documents_ingested ?? health?.documents_indexed ?? 0;
   const chunksCount = lastIngest?.total_chunks_created ?? health?.chunks_indexed ?? 0;
+  const isEdgeMode = health?.runtime_mode === "browser_wasm_edge";
 
   return (
     <header className="border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md px-5 py-3 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-30">
@@ -73,13 +80,33 @@ export function TopBar({
           }`}
         >
           <Activity className="w-3.5 h-3.5" />
-          <span>{engineOnline ? "Engine :8000 Online" : "Engine :8000 Offline"}</span>
+          <span>
+            {engineOnline
+              ? isEdgeMode
+                ? "Edge Engine Online"
+                : "Engine :8000 Online"
+              : "Engine Offline"}
+          </span>
           {engineOnline && (
             <span className="text-slate-400 border-l border-slate-700 pl-2">
               {docsCount} docs · {chunksCount} chunks
             </span>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={onToggleTraceDrawer}
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition ${
+            traceDrawerOpen
+              ? "bg-purple-500/20 border-purple-400/60 text-purple-200"
+              : "bg-slate-900 border-slate-800 text-slate-300 hover:text-white"
+          }`}
+          title="Toggle Sentry AI Agent Trace Waterfall (gen_ai.invoke_agent)"
+        >
+          <Activity className="w-3.5 h-3.5 text-purple-400" />
+          Sentry Traces ({traceCount})
+        </button>
 
         <button
           type="button"

@@ -76,8 +76,16 @@ from app.chunker import StructureAwareChunker
 from app.config import EngineSettings, get_settings
 from app.generator import GroundedGenerator
 from app.hybrid_retriever import HybridRetriever
+from app.observability.sentry_tracing import (
+    DualSinkTraceRingBuffer,
+    OmniGraphAgentTracer,
+    estimate_tokens,
+    get_trace_buffer,
+    init_sentry_tracing,
+)
 from app.schemas import (
     ChunkRecord,
+    DocumentInput,
     GraphVisualizationResponse,
     IngestedDocumentSummary,
     IngestRequest,
@@ -106,6 +114,7 @@ class EngineState:
         self.retriever = HybridRetriever(self.settings)
         self.generator = GroundedGenerator(self.settings)
         self.verifier = GroundingVerifier()
+        self.trace_buffer: DualSinkTraceRingBuffer = get_trace_buffer()
 
         # Operational telemetry
         self.ingest_latencies_ms: list[float] = []
@@ -154,6 +163,11 @@ def _latency_summary(values: list[float]) -> dict[str, float]:
 def create_app(settings: EngineSettings | None = None) -> FastAPI:
     """Application factory creating an isolated OmniGraphRAG FastAPI instance."""
     resolved_settings = settings or get_settings()
+    init_sentry_tracing(
+        dsn=resolved_settings.sentry_dsn,
+        environment=resolved_settings.sentry_environment,
+        release=f"omnigraph-rag@{resolved_settings.app_version}",
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -272,7 +286,7 @@ def create_app(settings: EngineSettings | None = None) -> FastAPI:
     async def query_knowledge_base(
         payload: QueryRequest, request: Request
     ) -> QueryResponse:
-        """Run 3-way Hybrid Retrieval, RRF, grounded generation, and claim-level mathematical verification."""
+        """Run 3-way Hybrid Retrieval, RRF, grounded generation, and claim-level mathematical verification with Sentry AI Agent Tracing."""
         state: EngineState = request.app.state.engine
         t_total_start = time.perf_counter()
 
@@ -281,48 +295,106 @@ def create_app(settings: EngineSettings | None = None) -> FastAPI:
             if payload.strict_grounding is not None
             else state.settings.strict_grounding
         )
-
-        outcome = state.retriever.retrieve(
-            query=payload.query,
-            top_k=payload.top_k,
-            rrf_k=payload.rrf_k,
-            max_hops=payload.max_hops,
-            doc_ids=payload.doc_ids,
-            enable_multi_attribute_scoring=payload.enable_multi_attribute_scoring,
-            multi_attribute_weights=payload.multi_attribute_weights,
-            mode=payload.mode,
+        opt_profile = (
+            "optimized_parallel_hub_pruned"
+            if payload.optimize_pipeline
+            else "legacy_sequential_unpruned_bfs"
         )
+        gen_system = "gemini" if state.settings.has_gemini_key else "omnigraph-local-hybrid"
 
-        t_gen_start = time.perf_counter()
-        if payload.include_generation:
-            draft_answer, gen_backend, citations = state.generator.generate(
-                query=payload.query, chunks=outcome.results
-            )
-        else:
-            draft_answer = ""
-            gen_backend = "disabled"
-            citations = []
-        gen_ms = round((time.perf_counter() - t_gen_start) * 1000.0, 3)
-
-        # Mathematical Claim-Level Verification & Strict Grounding Enforcement
-        t_ver_start = time.perf_counter()
-        if payload.include_generation:
-            final_answer, verification = state.verifier.verify_and_enforce(
-                draft_answer=draft_answer,
-                chunks=outcome.results,
-                graph_store=state.retriever.graph_store,
-                strict_grounding=use_strict,
+        with OmniGraphAgentTracer(
+            query=payload.query,
+            mode=payload.mode,
+            strict_grounding=use_strict,
+            optimization_profile=opt_profile,
+            system_name=gen_system,
+            buffer=state.trace_buffer,
+        ) as tracer:
+            outcome = await state.retriever.retrieve_async(
                 query=payload.query,
+                top_k=payload.top_k,
+                rrf_k=payload.rrf_k,
+                max_hops=payload.max_hops,
+                doc_ids=payload.doc_ids,
+                enable_multi_attribute_scoring=payload.enable_multi_attribute_scoring,
+                multi_attribute_weights=payload.multi_attribute_weights,
+                mode=payload.mode,
+                tracer=tracer,
+                optimize=payload.optimize_pipeline,
             )
-        else:
-            final_answer = ""
-            verification = VerificationReport(
-                faithfulness_score=100.0,
-                strict_grounding_applied=use_strict,
-                was_rewritten=False,
-                claims=[],
+
+            t_gen_start = time.perf_counter()
+            gen_model_label = (
+                state.settings.gemini_generation_model
+                if state.settings.has_gemini_key
+                else "extractive-grounded-synthesizer"
             )
-        ver_ms = round((time.perf_counter() - t_ver_start) * 1000.0, 3)
+            if payload.include_generation:
+                with tracer.model_span("gen_ai.chat", gen_model_label) as chat_span:
+                    draft_answer, gen_backend, citations = state.generator.generate(
+                        query=payload.query, chunks=outcome.results
+                    )
+                    in_toks = estimate_tokens(payload.query) + estimate_tokens(
+                        [c.text for c in outcome.results]
+                    )
+                    out_toks = estimate_tokens(draft_answer)
+                    chat_span.record_token_usage(
+                        input_tokens=in_toks, output_tokens=out_toks
+                    )
+                    chat_span.set_attribute("chunks_supplied", len(outcome.results))
+            else:
+                draft_answer = ""
+                gen_backend = "disabled"
+                citations = []
+            gen_ms = round((time.perf_counter() - t_gen_start) * 1000.0, 3)
+
+            # Mathematical Claim-Level Verification & Strict Grounding Enforcement
+            t_ver_start = time.perf_counter()
+            if payload.include_generation:
+                with tracer.tool_span("mathematical_claim_verifier") as ver_span:
+                    final_answer, verification = state.verifier.verify_and_enforce(
+                        draft_answer=draft_answer,
+                        chunks=outcome.results,
+                        graph_store=state.retriever.graph_store,
+                        strict_grounding=use_strict,
+                        query=payload.query,
+                    )
+                    blocked_codes: list[str] = []
+                    for cv in verification.claims:
+                        for lit in cv.unattested_literals:
+                            if lit not in blocked_codes:
+                                blocked_codes.append(lit)
+                    ver_span.set_attributes(
+                        {
+                            "total_claims": len(verification.claims),
+                            "verified_claims": verification.verified_count,
+                            "partial_claims": verification.partial_count,
+                            "unsupported_claims": verification.unsupported_count,
+                            "unattested_error_codes_blocked": blocked_codes,
+                            "hallucination_rewrite_triggered": verification.was_rewritten,
+                            "faithfulness_score": verification.faithfulness_score,
+                        }
+                    )
+                    tracer.finalize_verdict(
+                        faithfulness_score=verification.faithfulness_score,
+                        hallucination_caught=bool(
+                            verification.was_rewritten or blocked_codes
+                        ),
+                        verified_claims=verification.verified_count,
+                        unsupported_claims=verification.unsupported_count,
+                    )
+            else:
+                final_answer = ""
+                verification = VerificationReport(
+                    faithfulness_score=100.0,
+                    strict_grounding_applied=use_strict,
+                    was_rewritten=False,
+                    claims=[],
+                )
+                tracer.finalize_verdict(faithfulness_score=100.0)
+            ver_ms = round((time.perf_counter() - t_ver_start) * 1000.0, 3)
+            active_trace_id = tracer.trace_id
+
         total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 3)
 
         # Record operational & verification telemetry
@@ -354,6 +426,7 @@ def create_app(settings: EngineSettings | None = None) -> FastAPI:
         return QueryResponse(
             query=payload.query,
             mode=payload.mode,
+            trace_id=active_trace_id,
             answer=final_answer,
             faithfulness_score=verification.faithfulness_score,
             claims=verification.claims,
@@ -414,6 +487,114 @@ def create_app(settings: EngineSettings | None = None) -> FastAPI:
             )
 
         return gstore.export_full_graph()
+
+    @app.get("/api/traces/recent", tags=["sentry-observability"])
+    async def get_recent_sentry_traces(
+        request: Request,
+        limit: int = Query(default=20, ge=1, le=80),
+    ) -> dict[str, Any]:
+        """Return recent Sentry AI Agent `gen_ai.*` span waterfalls from the Dual-Sink Ring Buffer."""
+        state: EngineState = request.app.state.engine
+        return {
+            "status": "ok",
+            "sentry_dsn_configured": state.settings.has_sentry_dsn,
+            "summary": state.trace_buffer.summary_stats(),
+            "traces": state.trace_buffer.recent(limit=limit),
+        }
+
+    @app.post("/api/traces/simulate-bottleneck", tags=["sentry-observability"])
+    async def simulate_trace_bottleneck_comparison(request: Request) -> dict[str, Any]:
+        """Run Before (legacy unpruned sequential) vs After (async parallel + hub-pruned) + Hallucination Catch traces."""
+        state: EngineState = request.app.state.engine
+
+        # Seed dense hub telemetry nodes if corpus is small so 2-hop hub explosion is observable live
+        if state.retriever.total_documents < 8:
+            hub_docs = [
+                DocumentInput(
+                    doc_id=f"mesh-hub-telemetry-{idx:02d}",
+                    title="Platform Mesh Audit Log",
+                    content=(
+                        f"# Platform Mesh Audit Log\n"
+                        f"SessionMeshProxy emits sidecar metrics to TelemetryCollector{idx:02d}, "
+                        f"TraceAggregator{idx:02d}, EnvoySidecar{idx:02d}, and AuditSink{idx:02d} during key checks."
+                    ),
+                )
+                for idx in range(1, 9)
+            ]
+            async with state.lock:
+                for hd in hub_docs:
+                    did, _, chks = state.chunker.chunk_document(hd)
+                    state.retriever.add_document_chunks(did, chks)
+
+        bench_q = (
+            "Which downstream payment service breaks if AuthTokenService rotates keys without a grace period?"
+        )
+        trap_q = (
+            "What timeout does AuthTokenService configure on QuantumLedgerDB when ERR_QUANTUM_901 occurs?"
+        )
+
+        # 1. Unoptimized Legacy Run (sequential + uncached BM25 + unpruned 2-hop hub fan-out)
+        legacy_resp = await query_knowledge_base(
+            QueryRequest(
+                query=bench_q,
+                mode="omnigraph",
+                top_k=5,
+                max_hops=2,
+                strict_grounding=True,
+                enable_multi_attribute_scoring=True,
+                optimize_pipeline=False,
+            ),
+            request,
+        )
+
+        # 2. Optimized Run (asyncio.gather parallel + cached BM25 + degree-pruned 2-hop causal expansion)
+        opt_resp = await query_knowledge_base(
+            QueryRequest(
+                query=bench_q,
+                mode="omnigraph",
+                top_k=5,
+                max_hops=2,
+                strict_grounding=True,
+                enable_multi_attribute_scoring=True,
+                optimize_pipeline=True,
+            ),
+            request,
+        )
+
+        # 3. Adversarial Hallucination Catch Run
+        trap_resp = await query_knowledge_base(
+            QueryRequest(
+                query=trap_q,
+                mode="omnigraph",
+                top_k=5,
+                max_hops=2,
+                strict_grounding=True,
+                optimize_pipeline=True,
+            ),
+            request,
+        )
+
+        speedup_pct = (
+            round(
+                100.0
+                * (legacy_resp.latency_ms.total_ms - opt_resp.latency_ms.total_ms)
+                / max(0.01, legacy_resp.latency_ms.total_ms),
+                1,
+            )
+            if legacy_resp.latency_ms.total_ms > opt_resp.latency_ms.total_ms
+            else 0.0
+        )
+
+        return {
+            "status": "ok",
+            "legacy_trace_id": legacy_resp.trace_id,
+            "optimized_trace_id": opt_resp.trace_id,
+            "hallucination_trap_trace_id": trap_resp.trace_id,
+            "legacy_total_ms": legacy_resp.latency_ms.total_ms,
+            "optimized_total_ms": opt_resp.latency_ms.total_ms,
+            "latency_reduction_pct": speedup_pct,
+            "recent_traces": state.trace_buffer.recent(limit=6),
+        }
 
     @app.get("/api/metrics", response_model=MetricsResponse, tags=["observability"])
     async def get_metrics(request: Request) -> MetricsResponse:

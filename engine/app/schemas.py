@@ -480,6 +480,10 @@ class QueryRequest(BaseModel):
         default=None,
         description="Optional custom weights {'semantic': 0.6, 'recency': 0.2, 'authority': 0.2}.",
     )
+    optimize_pipeline: bool = Field(
+        default=True,
+        description="When true (default), enables asyncio parallel retrieval, BM25 token caching, and high-degree 2-hop hub pruning.",
+    )
 
 
 class CitationSpan(BaseModel):
@@ -513,6 +517,10 @@ class QueryResponse(BaseModel):
 
     query: str
     mode: Literal["omnigraph", "naive_vector"] = "omnigraph"
+    trace_id: str | None = Field(
+        default=None,
+        description="Sentry AI Agent trace ID linking this response to GET /api/traces/recent.",
+    )
     answer: str
     faithfulness_score: float = Field(
         default=100.0,

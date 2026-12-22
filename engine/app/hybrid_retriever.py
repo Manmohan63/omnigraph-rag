@@ -27,6 +27,7 @@ and document authority weights.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -38,7 +39,8 @@ from rank_bm25 import BM25Okapi
 
 from app.adapters.superlinked_idx import SuperlinkedMultiAttributeIndex
 from app.config import EngineSettings, get_settings
-from app.graph_store import GraphStore
+from app.graph_store import GraphExpansionStats, GraphStore
+from app.observability.sentry_tracing import OmniGraphAgentTracer, estimate_tokens
 from app.schemas import (
     ChunkAttribution,
     ChunkRecord,
@@ -361,14 +363,25 @@ class SparseBM25Index:
         query: str,
         top_n: int,
         allowed_chunk_ids: set[str] | None = None,
+        use_cached_corpus: bool = True,
+        raw_texts: list[str] | None = None,
     ) -> list[tuple[str, float]]:
-        if self._bm25 is None or not self._chunk_ids:
+        if not self._chunk_ids:
             return []
         q_tokens = tokenize_for_bm25(query)
         if not q_tokens:
             return []
 
-        raw_scores = self._bm25.get_scores(q_tokens)
+        bm25_engine = self._bm25
+        if not use_cached_corpus and raw_texts:
+            # Unoptimized legacy path: rebuilds tokenized BM25 corpus per query instead of reusing cached index
+            fresh_tokens = [tokenize_for_bm25(t) or ["__empty__"] for t in raw_texts]
+            bm25_engine = BM25Okapi(fresh_tokens)
+
+        if bm25_engine is None:
+            return []
+
+        raw_scores = bm25_engine.get_scores(q_tokens)
         scored: list[tuple[str, float]] = []
         for cid, sc in zip(self._chunk_ids, raw_scores):
             if allowed_chunk_ids is not None and cid not in allowed_chunk_ids:
@@ -396,6 +409,7 @@ class HybridSearchOutcome:
     graph_ms: float = 0.0
     rrf_fusion_ms: float = 0.0
     multi_attribute_ms: float = 0.0
+    graph_stats: GraphExpansionStats = field(default_factory=GraphExpansionStats)
 
 
 class HybridRetriever:
@@ -467,6 +481,240 @@ class HybridRetriever:
         enable_multi_attribute_scoring: bool | None = None,
         multi_attribute_weights: dict[str, float] | None = None,
         mode: str = "omnigraph",
+        tracer: OmniGraphAgentTracer | None = None,
+        optimize: bool = True,
+    ) -> HybridSearchOutcome:
+        """Synchronous 3-way retrieval entrypoint with optional Sentry AI Agent span instrumentation."""
+        return self._execute_retrieval(
+            query=query,
+            top_k=top_k,
+            rrf_k=rrf_k,
+            max_hops=max_hops,
+            doc_ids=doc_ids,
+            enable_multi_attribute_scoring=enable_multi_attribute_scoring,
+            multi_attribute_weights=multi_attribute_weights,
+            mode=mode,
+            tracer=tracer,
+            optimize=optimize,
+        )
+
+    async def retrieve_async(
+        self,
+        query: str,
+        top_k: int | None = None,
+        rrf_k: int | None = None,
+        max_hops: int | None = None,
+        doc_ids: list[str] | None = None,
+        enable_multi_attribute_scoring: bool | None = None,
+        multi_attribute_weights: dict[str, float] | None = None,
+        mode: str = "omnigraph",
+        tracer: OmniGraphAgentTracer | None = None,
+        optimize: bool = True,
+    ) -> HybridSearchOutcome:
+        """Async 3-way retrieval using `asyncio.gather` parallel fan-out when `optimize=True`."""
+        if not optimize or mode == "naive_vector":
+            return self._execute_retrieval(
+                query=query,
+                top_k=top_k,
+                rrf_k=rrf_k,
+                max_hops=max_hops,
+                doc_ids=doc_ids,
+                enable_multi_attribute_scoring=enable_multi_attribute_scoring,
+                multi_attribute_weights=multi_attribute_weights,
+                mode=mode,
+                tracer=tracer,
+                optimize=optimize,
+            )
+
+        k_results = top_k if top_k is not None else self.settings.default_top_k
+        fusion_k = rrf_k if rrf_k is not None else self.settings.rrf_k
+        hops = max_hops if max_hops is not None else self.settings.max_graph_hops
+        use_multi_attr = (
+            enable_multi_attribute_scoring
+            if enable_multi_attribute_scoring is not None
+            else self.settings.enable_multi_attribute_scoring
+        )
+        candidate_limit = max(k_results * self.settings.candidate_pool_multiplier, 24)
+
+        allowed_cids: set[str] | None = None
+        if doc_ids:
+            allowed_cids = set()
+            for did in doc_ids:
+                allowed_cids.update(self.doc_to_chunks.get(did, []))
+
+        if not self.chunks_by_id or (allowed_cids is not None and not allowed_cids):
+            return HybridSearchOutcome(
+                results=[],
+                matched_entities=[],
+                cypher_traces=[],
+                embedding_backend=self.dense_index.active_backend,
+                graph_backend=self.graph_store.active_backend,
+                multi_attribute_enabled=use_multi_attr,
+            )
+
+        # Record embedding model token span before parallel fan-out
+        emb_model = (
+            self.settings.gemini_embedding_model
+            if "gemini:" in self.dense_index.active_backend
+            else "local-tfidf-svd-128d"
+        )
+        if tracer is not None:
+            with tracer.model_span("gen_ai.embeddings", emb_model) as emb_span:
+                q_toks = estimate_tokens(query)
+                emb_span.record_token_usage(input_tokens=q_toks, output_tokens=0)
+                emb_span.set_attribute(
+                    "fallback_mode", "gemini:" not in self.dense_index.active_backend
+                )
+
+        from datetime import datetime, timezone
+
+        def run_dense() -> tuple[list[tuple[str, float]], float, float, float, str]:
+            iso = datetime.now(timezone.utc).isoformat()
+            s0 = time.perf_counter()
+            hits = self.dense_index.search(
+                query=query, top_n=candidate_limit, allowed_chunk_ids=allowed_cids
+            )
+            s1 = time.perf_counter()
+            return hits, round((s1 - s0) * 1000.0, 3), s0, s1, iso
+
+        def run_bm25() -> tuple[list[tuple[str, float]], float, float, float, str]:
+            iso = datetime.now(timezone.utc).isoformat()
+            s0 = time.perf_counter()
+            hits = self.bm25_index.search(
+                query=query,
+                top_n=candidate_limit,
+                allowed_chunk_ids=allowed_cids,
+                use_cached_corpus=True,
+            )
+            s1 = time.perf_counter()
+            return hits, round((s1 - s0) * 1000.0, 3), s0, s1, iso
+
+        def run_graph() -> tuple[
+            list[str],
+            list[tuple[str, float, int, list[GraphPathEvidence]]],
+            list[CypherQueryTrace],
+            GraphExpansionStats,
+            float,
+            float,
+            float,
+            str,
+        ]:
+            iso = datetime.now(timezone.utc).isoformat()
+            s0 = time.perf_counter()
+            ents, hits, traces, gstats = (
+                self.graph_store.retrieve_neighborhood_chunks_with_stats(
+                    query=query,
+                    max_hops=hops,
+                    top_n=candidate_limit,
+                    allowed_chunk_ids=allowed_cids,
+                    prune_high_degree_hubs=True,
+                )
+            )
+            s1 = time.perf_counter()
+            return ents, hits, traces, gstats, round((s1 - s0) * 1000.0, 3), s0, s1, iso
+
+        # Parallel fan-out across all 3 retrieval channels via asyncio.gather
+        (dense_hits, dense_ms, d_s0, d_s1, d_iso), (
+            bm25_hits,
+            bm25_ms,
+            b_s0,
+            b_s1,
+            b_iso,
+        ), (
+            matched_entities,
+            graph_hits,
+            cypher_traces,
+            gstats,
+            graph_ms,
+            g_s0,
+            g_s1,
+            g_iso,
+        ) = await asyncio.gather(
+            asyncio.to_thread(run_dense),
+            asyncio.to_thread(run_bm25),
+            asyncio.to_thread(run_graph),
+        )
+
+        if tracer is not None:
+            tracer.record_parallel_tool_span(
+                tool_name="dense_vector_retriever",
+                start_perf=d_s0,
+                end_perf=d_s1,
+                started_iso=d_iso,
+                attributes={
+                    "embedding_model": emb_model,
+                    "top_k_cosine_scores": [round(s, 4) for _, s in dense_hits[:3]],
+                    "fallback_mode": "gemini:" not in self.dense_index.active_backend,
+                    "candidates_matched": len(dense_hits),
+                    "parallel_async": True,
+                },
+            )
+            err_toks = [
+                t
+                for t in tokenize_for_bm25(query)
+                if t.startswith("err_") or t.startswith("0x") or any(c.isdigit() for c in t)
+            ]
+            tracer.record_parallel_tool_span(
+                tool_name="bm25_lexical_retriever",
+                start_perf=b_s0,
+                end_perf=b_s1,
+                started_iso=b_iso,
+                attributes={
+                    "error_code_token_hits": err_toks[:8],
+                    "top_k_bm25_scores": [round(s, 4) for _, s in bm25_hits[:3]],
+                    "corpus_cache_hit": True,
+                    "candidates_matched": len(bm25_hits),
+                    "parallel_async": True,
+                },
+            )
+            tracer.record_parallel_tool_span(
+                tool_name="knowledge_graph_2hop_expander",
+                start_perf=g_s0,
+                end_perf=g_s1,
+                started_iso=g_iso,
+                attributes={
+                    "seed_entities": matched_entities,
+                    "hop1_triples_traversed": gstats.hop1_triples_traversed,
+                    "hop2_triples_traversed": gstats.hop2_triples_traversed,
+                    "total_triples_traversed": gstats.hop1_triples_traversed
+                    + gstats.hop2_triples_traversed,
+                    "high_degree_hubs_pruned": gstats.high_degree_hubs_pruned,
+                    "cypher_or_multidigraph_path_count": gstats.paths_discovered,
+                    "graph_backend": self.graph_store.active_backend,
+                    "parallel_async": True,
+                },
+            )
+
+        return self._fuse_and_rescore(
+            dense_hits=dense_hits,
+            bm25_hits=bm25_hits,
+            graph_hits=graph_hits,
+            matched_entities=matched_entities,
+            cypher_traces=cypher_traces,
+            gstats=gstats,
+            dense_ms=dense_ms,
+            bm25_ms=bm25_ms,
+            graph_ms=graph_ms,
+            fusion_k=fusion_k,
+            k_results=k_results,
+            candidate_limit=candidate_limit,
+            use_multi_attr=use_multi_attr,
+            multi_attribute_weights=multi_attribute_weights,
+            tracer=tracer,
+        )
+
+    def _execute_retrieval(
+        self,
+        query: str,
+        top_k: int | None = None,
+        rrf_k: int | None = None,
+        max_hops: int | None = None,
+        doc_ids: list[str] | None = None,
+        enable_multi_attribute_scoring: bool | None = None,
+        multi_attribute_weights: dict[str, float] | None = None,
+        mode: str = "omnigraph",
+        tracer: OmniGraphAgentTracer | None = None,
+        optimize: bool = True,
     ) -> HybridSearchOutcome:
         """Execute 3-way retrieval (or dense-only 'naive_vector' baseline), RRF, and optional Multi-Attribute scoring."""
         k_results = top_k if top_k is not None else self.settings.default_top_k
@@ -500,11 +748,39 @@ class HybridRetriever:
                 multi_attribute_enabled=use_multi_attr and not is_naive,
             )
 
+        emb_model = (
+            self.settings.gemini_embedding_model
+            if "gemini:" in self.dense_index.active_backend
+            else "local-tfidf-svd-128d"
+        )
+        if tracer is not None:
+            with tracer.model_span("gen_ai.embeddings", emb_model) as emb_span:
+                emb_span.record_token_usage(
+                    input_tokens=estimate_tokens(query), output_tokens=0
+                )
+                emb_span.set_attribute(
+                    "fallback_mode", "gemini:" not in self.dense_index.active_backend
+                )
+
         # 1. Dense Semantic Retrieval
         t0 = time.perf_counter()
-        dense_hits = self.dense_index.search(
-            query=query, top_n=candidate_limit, allowed_chunk_ids=allowed_cids
-        )
+        if tracer is not None:
+            with tracer.tool_span("dense_vector_retriever") as d_span:
+                dense_hits = self.dense_index.search(
+                    query=query, top_n=candidate_limit, allowed_chunk_ids=allowed_cids
+                )
+                d_span.set_attributes(
+                    {
+                        "embedding_model": emb_model,
+                        "top_k_cosine_scores": [round(s, 4) for _, s in dense_hits[:3]],
+                        "fallback_mode": "gemini:" not in self.dense_index.active_backend,
+                        "candidates_matched": len(dense_hits),
+                    }
+                )
+        else:
+            dense_hits = self.dense_index.search(
+                query=query, top_n=candidate_limit, allowed_chunk_ids=allowed_cids
+            )
         t1 = time.perf_counter()
 
         if is_naive:
@@ -531,42 +807,170 @@ class HybridRetriever:
             )
 
         # 2. Sparse Lexical BM25 Retrieval
-        bm25_hits = self.bm25_index.search(
-            query=query, top_n=candidate_limit, allowed_chunk_ids=allowed_cids
+        raw_corpus_for_unopt = (
+            None
+            if optimize
+            else [c.contextualized_text for c in self.chunks_by_id.values()]
         )
-        t2 = time.perf_counter()
-
-        # 3. Multi-hop Knowledge Graph Neighborhood Expansion (Neo4j / MultiDiGraph)
-        matched_entities, graph_hits, cypher_traces = (
-            self.graph_store.retrieve_neighborhood_chunks(
+        if tracer is not None:
+            with tracer.tool_span("bm25_lexical_retriever") as b_span:
+                bm25_hits = self.bm25_index.search(
+                    query=query,
+                    top_n=candidate_limit,
+                    allowed_chunk_ids=allowed_cids,
+                    use_cached_corpus=optimize,
+                    raw_texts=raw_corpus_for_unopt,
+                )
+                err_toks = [
+                    t
+                    for t in tokenize_for_bm25(query)
+                    if t.startswith("err_") or t.startswith("0x") or any(c.isdigit() for c in t)
+                ]
+                b_span.set_attributes(
+                    {
+                        "error_code_token_hits": err_toks[:8],
+                        "top_k_bm25_scores": [round(s, 4) for _, s in bm25_hits[:3]],
+                        "corpus_cache_hit": optimize,
+                        "candidates_matched": len(bm25_hits),
+                    }
+                )
+        else:
+            bm25_hits = self.bm25_index.search(
                 query=query,
-                max_hops=hops,
                 top_n=candidate_limit,
                 allowed_chunk_ids=allowed_cids,
+                use_cached_corpus=optimize,
+                raw_texts=raw_corpus_for_unopt,
             )
-        )
+        t2 = time.perf_counter()
+
+        # 3. Multi-hop Knowledge Graph Neighborhood Expansion
+        if tracer is not None:
+            with tracer.tool_span("knowledge_graph_2hop_expander") as g_span:
+                matched_entities, graph_hits, cypher_traces, gstats = (
+                    self.graph_store.retrieve_neighborhood_chunks_with_stats(
+                        query=query,
+                        max_hops=hops,
+                        top_n=candidate_limit,
+                        allowed_chunk_ids=allowed_cids,
+                        prune_high_degree_hubs=optimize,
+                    )
+                )
+                g_span.set_attributes(
+                    {
+                        "seed_entities": matched_entities,
+                        "hop1_triples_traversed": gstats.hop1_triples_traversed,
+                        "hop2_triples_traversed": gstats.hop2_triples_traversed,
+                        "total_triples_traversed": gstats.hop1_triples_traversed
+                        + gstats.hop2_triples_traversed,
+                        "high_degree_hubs_pruned": gstats.high_degree_hubs_pruned,
+                        "cypher_or_multidigraph_path_count": gstats.paths_discovered,
+                        "graph_backend": self.graph_store.active_backend,
+                        "parallel_async": False,
+                    }
+                )
+        else:
+            matched_entities, graph_hits, cypher_traces, gstats = (
+                self.graph_store.retrieve_neighborhood_chunks_with_stats(
+                    query=query,
+                    max_hops=hops,
+                    top_n=candidate_limit,
+                    allowed_chunk_ids=allowed_cids,
+                    prune_high_degree_hubs=optimize,
+                )
+            )
         t3 = time.perf_counter()
 
-        # 4. Reciprocal Rank Fusion: score(d) = sum_{m} 1 / (k + rank_m(d))
-        pool_size = candidate_limit if use_multi_attr else k_results
-        fused = self.reciprocal_rank_fusion(
+        return self._fuse_and_rescore(
             dense_hits=dense_hits,
             bm25_hits=bm25_hits,
             graph_hits=graph_hits,
-            rrf_k=fusion_k,
-            top_k=pool_size,
+            matched_entities=matched_entities,
+            cypher_traces=cypher_traces,
+            gstats=gstats,
+            dense_ms=round((t1 - t0) * 1000.0, 3),
+            bm25_ms=round((t2 - t1) * 1000.0, 3),
+            graph_ms=round((t3 - t2) * 1000.0, 3),
+            fusion_k=fusion_k,
+            k_results=k_results,
+            candidate_limit=candidate_limit,
+            use_multi_attr=use_multi_attr,
+            multi_attribute_weights=multi_attribute_weights,
+            tracer=tracer,
         )
-        t4 = time.perf_counter()
 
-        # 5. Optional Pluggable Sponsor Track: Multi-Attribute Composite Vector Re-Scoring
-        if use_multi_attr and fused:
-            fused = self.multi_attr_index.rescore_retrieved_chunks(
-                results=fused,
-                chunks_by_id=self.chunks_by_id,
-                custom_weights=multi_attribute_weights,
-                top_k=k_results,
+    def _fuse_and_rescore(
+        self,
+        dense_hits: list[tuple[str, float]],
+        bm25_hits: list[tuple[str, float]],
+        graph_hits: list[tuple[str, float, int, list[GraphPathEvidence]]],
+        matched_entities: list[str],
+        cypher_traces: list[CypherQueryTrace],
+        gstats: GraphExpansionStats,
+        dense_ms: float,
+        bm25_ms: float,
+        graph_ms: float,
+        fusion_k: int,
+        k_results: int,
+        candidate_limit: int,
+        use_multi_attr: bool,
+        multi_attribute_weights: dict[str, float] | None,
+        tracer: OmniGraphAgentTracer | None,
+    ) -> HybridSearchOutcome:
+        t3 = time.perf_counter()
+        pool_size = candidate_limit if use_multi_attr else k_results
+
+        if tracer is not None:
+            with tracer.tool_span("reciprocal_rank_fusion_superlinked") as rrf_span:
+                fused = self.reciprocal_rank_fusion(
+                    dense_hits=dense_hits,
+                    bm25_hits=bm25_hits,
+                    graph_hits=graph_hits,
+                    rrf_k=fusion_k,
+                    top_k=pool_size,
+                )
+                t4 = time.perf_counter()
+                if use_multi_attr and fused:
+                    fused = self.multi_attr_index.rescore_retrieved_chunks(
+                        results=fused,
+                        chunks_by_id=self.chunks_by_id,
+                        custom_weights=multi_attribute_weights,
+                        top_k=k_results,
+                    )
+                t5 = time.perf_counter()
+                consensus_3way = sum(
+                    1 for c in fused if len(c.attribution.retrievers) == 3
+                )
+                top_ma = fused[0].attribution.multi_attribute if fused else None
+                rrf_span.set_attributes(
+                    {
+                        "rrf_k": fusion_k,
+                        "dense_candidates": len(dense_hits),
+                        "bm25_candidates": len(bm25_hits),
+                        "graph_candidates": len(graph_hits),
+                        "consensus_3way_hits": consensus_3way,
+                        "multi_attribute_enabled": use_multi_attr,
+                        "top_recency_score": top_ma.recency_score if top_ma else None,
+                        "top_authority_score": top_ma.authority_score if top_ma else None,
+                    }
+                )
+        else:
+            fused = self.reciprocal_rank_fusion(
+                dense_hits=dense_hits,
+                bm25_hits=bm25_hits,
+                graph_hits=graph_hits,
+                rrf_k=fusion_k,
+                top_k=pool_size,
             )
-        t5 = time.perf_counter()
+            t4 = time.perf_counter()
+            if use_multi_attr and fused:
+                fused = self.multi_attr_index.rescore_retrieved_chunks(
+                    results=fused,
+                    chunks_by_id=self.chunks_by_id,
+                    custom_weights=multi_attribute_weights,
+                    top_k=k_results,
+                )
+            t5 = time.perf_counter()
 
         return HybridSearchOutcome(
             results=fused,
@@ -575,11 +979,12 @@ class HybridRetriever:
             embedding_backend=self.dense_index.active_backend,
             graph_backend=self.graph_store.active_backend,
             multi_attribute_enabled=use_multi_attr,
-            dense_ms=round((t1 - t0) * 1000.0, 3),
-            bm25_ms=round((t2 - t1) * 1000.0, 3),
-            graph_ms=round((t3 - t2) * 1000.0, 3),
+            dense_ms=dense_ms,
+            bm25_ms=bm25_ms,
+            graph_ms=graph_ms,
             rrf_fusion_ms=round((t4 - t3) * 1000.0, 3),
             multi_attribute_ms=round((t5 - t4) * 1000.0, 3) if use_multi_attr else 0.0,
+            graph_stats=gstats,
         )
 
     def reciprocal_rank_fusion(

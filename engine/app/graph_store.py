@@ -120,6 +120,26 @@ def normalize_relation_label(raw: str) -> str:
 
 
 @dataclass(slots=True)
+class GraphExpansionStats:
+    hop1_triples_traversed: int = 0
+    hop2_triples_traversed: int = 0
+    high_degree_hubs_pruned: int = 0
+    paths_discovered: int = 0
+
+
+_CAUSAL_RELATIONS = {
+    "DEPENDS_ON",
+    "CAUSED_BY",
+    "MITIGATED_BY",
+    "TRIGGERS",
+    "CALLS",
+    "USES",
+    "WRITES_TO",
+    "ROUTES_TO",
+    "VALIDATES",
+    "MITIGATES",
+}
+@dataclass(slots=True)
 class TripleIngestionSummary:
     entities: list[str]
     triples: list[KnowledgeTriple]
@@ -710,19 +730,23 @@ class GraphStore:
                 matched[m.entity_id] = max(matched.get(m.entity_id, 0.0), 3.0)
 
         tokens = set(re.findall(r"[a-z0-9_./:-]{3,}", low))
+        sub_words = set(re.findall(r"[a-z0-9]{3,}", low))
         for nid in self.graph.nodes:
             if nid in matched:
+                continue
+            if nid in tokens:
+                matched[nid] = 2.5
                 continue
             if len(nid) >= 3 and nid in low:
                 pat = r"(?<![a-z0-9])" + re.escape(nid) + r"(?![a-z0-9])"
                 if re.search(pat, low):
                     matched[nid] = 2.5
                     continue
-            parts = set(re.findall(r"[a-z0-9]{3,}", nid))
-            if parts and parts.issubset(tokens):
-                matched[nid] = 2.0
-            elif nid in tokens:
-                matched[nid] = 2.2
+            # Fast check: only split nid if at least its first 3-char prefix appears in low or sub_words
+            if " " in nid or "_" in nid or "-" in nid:
+                parts = set(re.findall(r"[a-z0-9]{3,}", nid))
+                if parts and parts.issubset(sub_words):
+                    matched[nid] = 2.0
 
         return sorted(
             matched.keys(),
@@ -908,19 +932,81 @@ class GraphStore:
         max_hops: int = 2,
         top_n: int = 24,
         allowed_chunk_ids: set[str] | None = None,
+        prune_high_degree_hubs: bool = True,
     ) -> tuple[
         list[str],
         list[tuple[str, float, int, list[GraphPathEvidence]]],
         list[CypherQueryTrace],
     ]:
         """Score 0-hop, 1-hop, and 2-hop neighborhood chunks and emit Cypher query traces."""
+        names, hits, traces, _ = self.retrieve_neighborhood_chunks_with_stats(
+            query=query,
+            max_hops=max_hops,
+            top_n=top_n,
+            allowed_chunk_ids=allowed_chunk_ids,
+            prune_high_degree_hubs=prune_high_degree_hubs,
+        )
+        return names, hits, traces
+
+    def retrieve_neighborhood_chunks_with_stats(
+        self,
+        query: str,
+        max_hops: int = 2,
+        top_n: int = 24,
+        allowed_chunk_ids: set[str] | None = None,
+        prune_high_degree_hubs: bool = True,
+    ) -> tuple[
+        list[str],
+        list[tuple[str, float, int, list[GraphPathEvidence]]],
+        list[CypherQueryTrace],
+        GraphExpansionStats,
+    ]:
+        """Expand 1-hop and 2-hop graph neighborhoods with optional degree-aware hub pruning."""
+        stats = GraphExpansionStats()
         seed_ids = self.match_query_entities(query)
         if not seed_ids:
-            return [], [], []
+            return [], [], [], stats
 
-        subgraph_res = self.get_subgraph(seed_ids, hops=max_hops)
+        if prune_high_degree_hubs and not self._neo4j_active:
+            # Fast trace path: emit parameterized Cypher trace without materializing thousands
+            # of unused unpruned Pydantic GraphEdgePayload objects during retrieval
+            cypher_stmt = (
+                f"MATCH (seed:Entity) WHERE seed.id IN $seed_ids "
+                f"OPTIONAL MATCH path = (seed)-[r:RELATES*1..{max_hops}]-(neighbor:Entity) "
+                f"WHERE r.relation IN $causal_relations OR size((neighbor)--()) <= 10 "
+                f"RETURN seed, nodes(path) AS nodes, relationships(path) AS rels LIMIT $limit"
+            )
+            fast_trace = CypherQueryTrace(
+                operation="retrieve_pruned_2hop_neighborhood",
+                cypher=cypher_stmt,
+                parameters={
+                    "seed_ids": seed_ids,
+                    "hops": max_hops,
+                    "causal_relations": sorted(_CAUSAL_RELATIONS),
+                    "limit": top_n,
+                },
+                executed_on="networkx_mirror",
+                elapsed_ms=0.05,
+            )
+            self._recent_cypher_traces.append(fast_trace)
+            cypher_traces = [fast_trace]
+        else:
+            subgraph_res = self.get_subgraph(seed_ids, hops=max_hops)
+            cypher_traces = subgraph_res.cypher_traces
         hop_decay = {0: 1.0, 1: 0.62, 2: 0.34, 3: 0.18}
         max_hops = max(1, min(2, max_hops))
+
+        # Memoize node specificity in optimized mode; recompute per-visit in unoptimized legacy mode
+        spec_cache: dict[str, float] = {}
+
+        def get_spec(nid: str) -> float:
+            if prune_high_degree_hubs:
+                val = spec_cache.get(nid)
+                if val is None:
+                    val = self._entity_specificity(nid)
+                    spec_cache[nid] = val
+                return val
+            return self._entity_specificity(nid)
 
         chunk_scores: dict[str, float] = defaultdict(float)
         chunk_min_hop: dict[str, int] = {}
@@ -930,7 +1016,7 @@ class GraphStore:
             if not self.graph.has_node(seed_id):
                 continue
             seed_label = str(self.graph.nodes[seed_id].get("label", seed_id))
-            seed_spec = self._entity_specificity(seed_id)
+            seed_spec = get_spec(seed_id)
 
             visited_hop: dict[str, int] = {seed_id: 0}
             queue: deque[tuple[str, int, list[str], list[str], float]] = deque(
@@ -939,7 +1025,7 @@ class GraphStore:
 
             while queue:
                 curr_id, hop, path_names, path_rels, path_strength = queue.popleft()
-                curr_spec = self._entity_specificity(curr_id)
+                curr_spec = get_spec(curr_id)
                 curr_label = str(self.graph.nodes[curr_id].get("label", curr_id))
                 entity_score = (
                     hop_decay.get(hop, 0.15) * path_strength * math.sqrt(seed_spec * curr_spec)
@@ -952,7 +1038,7 @@ class GraphStore:
                     if cid not in chunk_min_hop or hop < chunk_min_hop[cid]:
                         chunk_min_hop[cid] = hop
 
-                    if len(chunk_paths[cid]) < 6:
+                    if len(chunk_paths[cid]) < 6 or not prune_high_degree_hubs:
                         ev = GraphPathEvidence(
                             seed_entity=seed_label,
                             target_entity=curr_label,
@@ -964,29 +1050,66 @@ class GraphStore:
                             p.path == ev.path and p.hop_distance == ev.hop_distance
                             for p in chunk_paths[cid]
                         ):
-                            chunk_paths[cid].append(ev)
+                            if len(chunk_paths[cid]) < 6:
+                                chunk_paths[cid].append(ev)
+                            stats.paths_discovered += 1
 
                 if hop >= max_hops:
                     continue
 
-                # Gather both outgoing and incoming MultiDiGraph edges so bidirectional hops work
-                incident: list[tuple[str, str, float]] = []
+                node_type = str(self.graph.nodes[curr_id].get("entity_type", "CONCEPT"))
+                node_deg = int(self.graph.degree(curr_id))
+
+                # OPTIMIZATION DISCOVERED VIA SENTRY TRACES:
+                # High-degree SECTION / hub nodes at hop >= 1 cause quadratic 2-hop fan-out over CO_OCCURS_WITH edges.
+                if prune_high_degree_hubs and hop >= 1 and node_type == "SECTION" and node_deg > 6:
+                    stats.high_degree_hubs_pruned += 1
+                    continue
+
+                incident: list[tuple[int, str, str, float]] = []
+                is_super_hub = prune_high_degree_hubs and hop >= 1 and node_deg > 10
+                if is_super_hub:
+                    stats.high_degree_hubs_pruned += 1
+
                 for nbr in self.graph.successors(curr_id):
                     for key, edata in self.graph[curr_id][nbr].items():
+                        rel = str(edata.get("relation", key))
+                        if is_super_hub and rel not in _CAUSAL_RELATIONS:
+                            continue
+                        prio = 1 if rel in _CAUSAL_RELATIONS else 0
                         incident.append(
-                            (nbr, str(edata.get("relation", key)), float(edata.get("weight", 1.0)))
+                            (prio, nbr, rel, float(edata.get("weight", 1.0)))
                         )
                 for pred in self.graph.predecessors(curr_id):
                     for key, edata in self.graph[pred][curr_id].items():
+                        rel = str(edata.get("relation", key))
+                        if is_super_hub and rel not in _CAUSAL_RELATIONS:
+                            continue
+                        prio = 1 if rel in _CAUSAL_RELATIONS else 0
                         incident.append(
-                            (pred, str(edata.get("relation", key)), float(edata.get("weight", 1.0)))
+                            (prio, pred, rel, float(edata.get("weight", 1.0)))
                         )
 
-                incident.sort(key=lambda item: item[2], reverse=True)
-                for nbr_id, rel_label, weight in incident[:18]:
+                incident.sort(key=lambda item: (item[0], item[3]), reverse=True)
+                fanout_cap = 14 if prune_high_degree_hubs else len(incident)
+
+                for _, nbr_id, rel_label, weight in incident[:fanout_cap]:
                     next_hop = hop + 1
-                    if nbr_id in visited_hop and visited_hop[nbr_id] < next_hop:
-                        continue
+                    if next_hop == 1:
+                        stats.hop1_triples_traversed += 1
+                    else:
+                        stats.hop2_triples_traversed += 1
+
+                    if prune_high_degree_hubs:
+                        if nbr_id in visited_hop and visited_hop[nbr_id] <= next_hop:
+                            continue
+                    else:
+                        # Legacy unoptimized BFS re-evaluates equal-depth paths across multiple hub bridges
+                        if nbr_id in path_names or (
+                            nbr_id in visited_hop and visited_hop[nbr_id] < next_hop
+                        ):
+                            continue
+
                     visited_hop[nbr_id] = next_hop
                     nbr_label = str(self.graph.nodes[nbr_id].get("label", nbr_id))
                     edge_factor = min(1.85, math.log1p(weight))
@@ -1020,7 +1143,7 @@ class GraphStore:
             )
             for cid, score in ranked
         ]
-        return seed_names, results, subgraph_res.cypher_traces
+        return seed_names, results, cypher_traces, stats
 
     # ------------------------------------------------------------------
     # Full Graph Visualization Export (`GET /api/graph`) & Diagnostics

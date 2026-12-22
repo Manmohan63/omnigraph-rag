@@ -124,6 +124,7 @@ export interface LatencyBreakdownMs {
 export interface QueryResponse {
   query: string;
   mode: "omnigraph" | "naive_vector";
+  trace_id?: string | null;
   answer: string;
   faithfulness_score: number;
   claims: ClaimVerification[];
@@ -187,4 +188,65 @@ export interface HealthResponse {
   generation_backend: string;
   multi_attribute_scoring_default: boolean;
   strict_grounding_default: boolean;
+  runtime_mode?: "fastapi_live" | "browser_wasm_edge";
 }
+
+export interface TraceSpanRecord {
+  span_id: string;
+  parent_span_id: string | null;
+  trace_id: string;
+  op: string;
+  name: string;
+  status: string;
+  start_timestamp: string;
+  start_offset_ms: number;
+  duration_ms: number;
+  attributes: Record<string, unknown>;
+}
+
+export interface AgentTraceRecord {
+  trace_id: string;
+  root_span_id: string;
+  transaction_name: string;
+  op: string;
+  agent_name: string;
+  timestamp: string;
+  query: string;
+  mode: string;
+  optimization_profile: string;
+  status: string;
+  duration_ms: number;
+  faithfulness_score: number;
+  strict_grounding: boolean;
+  hallucination_caught: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  sentry_sdk_emitted: boolean;
+  attributes: Record<string, unknown>;
+  spans: TraceSpanRecord[];
+}
+
+export interface RecentTracesResponse {
+  status: "ok";
+  sentry_dsn_configured: boolean;
+  summary: {
+    captured_traces: number;
+    avg_duration_ms: number;
+    avg_total_tokens: number;
+    hallucinations_caught: number;
+  };
+  traces: AgentTraceRecord[];
+}
+
+export interface BottleneckSimulationResponse {
+  status: "ok";
+  legacy_trace_id: string;
+  optimized_trace_id: string;
+  hallucination_trap_trace_id: string;
+  legacy_total_ms: number;
+  optimized_total_ms: number;
+  latency_reduction_pct: number;
+  recent_traces: AgentTraceRecord[];
+}
+

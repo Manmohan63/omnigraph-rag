@@ -1,16 +1,19 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { ComparisonPane } from "@/components/ComparisonPane";
 import { KnowledgeGraphExplorer } from "@/components/KnowledgeGraphExplorer";
 import { CitationInspector } from "@/components/CitationInspector";
+import { SentryTraceWaterfall } from "@/components/SentryTraceWaterfall";
 import {
   ENGINE_BASE_URL,
   fetchEngineHealth,
   fetchKnowledgeGraph,
+  fetchRecentSentryTraces,
   ingestSampleDocuments,
+  runBottleneckSimulation,
   runPipelineQuery,
 } from "@/lib/api";
 import {
@@ -18,6 +21,7 @@ import {
   PRESET_BENCHMARK_QUERIES,
 } from "@/lib/sampleCorpus";
 import {
+  AgentTraceRecord,
   GraphVisualizationResponse,
   HealthResponse,
   IngestResponse,
@@ -41,28 +45,15 @@ export default function VerifiableIntelligenceStudioPage() {
   const [graphData, setGraphData] =
     useState<GraphVisualizationResponse | null>(null);
 
+  const [traces, setTraces] = useState<AgentTraceRecord[]>([]);
+  const [traceDrawerOpen, setTraceDrawerOpen] = useState<boolean>(true);
+  const [simulatingTrace, setSimulatingTrace] = useState<boolean>(false);
+  const [lastSpeedupPct, setLastSpeedupPct] = useState<number | null>(null);
+
   const [selectedClaimIndex, setSelectedClaimIndex] = useState<number>(0);
   const [strictGrounding, setStrictGrounding] = useState<boolean>(true);
   const [multiAttrScoring, setMultiAttrScoring] = useState<boolean>(true);
-
-  const refreshStatusAndGraph = useCallback(async () => {
-    try {
-      const h = await fetchEngineHealth();
-      setHealth(h);
-      setEngineOnline(true);
-      setErrorBanner(null);
-      if (h.documents_indexed > 0) {
-        const g = await fetchKnowledgeGraph();
-        setGraphData(g);
-      }
-    } catch {
-      setEngineOnline(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshStatusAndGraph();
-  }, [refreshStatusAndGraph]);
+  const autoBootstrapped = useRef<boolean>(false);
 
   const executeDualComparison = useCallback(
     async (targetQuery?: string) => {
@@ -89,9 +80,11 @@ export default function VerifiableIntelligenceStudioPage() {
           }),
           fetchKnowledgeGraph(),
         ]);
+        const recentTraces = await fetchRecentSentryTraces(12);
         setNaiveResult(naiveRes);
         setOmniResult(omniRes);
         setGraphData(fullGraph);
+        setTraces(recentTraces.traces);
         setSelectedClaimIndex(0);
         setEngineOnline(true);
       } catch (err) {
@@ -107,7 +100,7 @@ export default function VerifiableIntelligenceStudioPage() {
     [query, strictGrounding, multiAttrScoring]
   );
 
-  const handleLoadSampleCorpus = async () => {
+  const handleLoadSampleCorpus = useCallback(async () => {
     setIngesting(true);
     setErrorBanner(null);
     try {
@@ -121,19 +114,47 @@ export default function VerifiableIntelligenceStudioPage() {
       setGraphData(g);
       setEngineOnline(true);
 
-      // Immediately execute the flagship 2-hop comparison so all 3 panes light up
       const defaultQ = query.trim() || PRESET_BENCHMARK_QUERIES[0].query;
       await executeDualComparison(defaultQ);
     } catch (err) {
       setErrorBanner(
         err instanceof Error
           ? err.message
-          : `Failed connecting to FastAPI engine at ${ENGINE_BASE_URL}. Start uvicorn on port 8000.`
+          : `Failed connecting to FastAPI engine at ${ENGINE_BASE_URL}`
       );
     } finally {
       setIngesting(false);
     }
+  }, [query, executeDualComparison]);
+
+  const handleSimulateBottleneck = async () => {
+    setSimulatingTrace(true);
+    setTraceDrawerOpen(true);
+    try {
+      const sim = await runBottleneckSimulation();
+      setTraces(sim.recent_traces);
+      setLastSpeedupPct(sim.latency_reduction_pct);
+    } finally {
+      setSimulatingTrace(false);
+    }
   };
+
+  // Auto-bootstrap sample corpus & initial 2-hop trace on first visit so live link is immediately interactive
+  useEffect(() => {
+    if (autoBootstrapped.current) return;
+    autoBootstrapped.current = true;
+    (async () => {
+      const h = await fetchEngineHealth();
+      setHealth(h);
+      setEngineOnline(true);
+      if (h.documents_indexed === 0) {
+        await ingestSampleDocuments(ENTERPRISE_SAMPLE_CORPUS);
+      }
+      const updatedHealth = await fetchEngineHealth();
+      setHealth(updatedHealth);
+      await executeDualComparison(PRESET_BENCHMARK_QUERIES[0].query);
+    })();
+  }, [executeDualComparison]);
 
   const activeClaim =
     omniResult?.claims?.[selectedClaimIndex] ??
@@ -151,6 +172,9 @@ export default function VerifiableIntelligenceStudioPage() {
         onToggleStrictGrounding={() => setStrictGrounding((v) => !v)}
         multiAttrScoring={multiAttrScoring}
         onToggleMultiAttrScoring={() => setMultiAttrScoring((v) => !v)}
+        traceDrawerOpen={traceDrawerOpen}
+        onToggleTraceDrawer={() => setTraceDrawerOpen((v) => !v)}
+        traceCount={traces.length}
         onLoadSampleCorpus={handleLoadSampleCorpus}
       />
 
@@ -162,9 +186,8 @@ export default function VerifiableIntelligenceStudioPage() {
       )}
 
       {/* 3-Pane Studio Workspace */}
-      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
-        {/* Left Pane (4 cols): Side-by-Side Naive RAG vs OmniGraphRAG */}
-        <div className="lg:col-span-4 min-h-[520px] lg:min-h-0 lg:h-full overflow-hidden">
+      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0 overflow-hidden">
+        <div className="lg:col-span-4 min-h-[420px] lg:min-h-0 lg:h-full overflow-hidden">
           <ComparisonPane
             query={query}
             onQueryChange={setQuery}
@@ -177,8 +200,7 @@ export default function VerifiableIntelligenceStudioPage() {
           />
         </div>
 
-        {/* Center Pane (5 cols): Interactive Knowledge Graph Explorer */}
-        <div className="lg:col-span-5 min-h-[520px] lg:min-h-0 lg:h-full overflow-hidden">
+        <div className="lg:col-span-5 min-h-[420px] lg:min-h-0 lg:h-full overflow-hidden">
           <KnowledgeGraphExplorer
             graph={graphData}
             omniResult={omniResult}
@@ -186,8 +208,7 @@ export default function VerifiableIntelligenceStudioPage() {
           />
         </div>
 
-        {/* Right Pane (3 cols): Claim-by-Claim Citation Inspector */}
-        <div className="lg:col-span-3 min-h-[520px] lg:min-h-0 lg:h-full overflow-hidden">
+        <div className="lg:col-span-3 min-h-[420px] lg:min-h-0 lg:h-full overflow-hidden">
           <CitationInspector
             omniResult={omniResult}
             selectedClaimIndex={selectedClaimIndex}
@@ -195,6 +216,16 @@ export default function VerifiableIntelligenceStudioPage() {
           />
         </div>
       </main>
+
+      {/* 4th Pane / Drawer: Sentry AI Agent Trace Waterfall */}
+      <SentryTraceWaterfall
+        traces={traces}
+        isOpen={traceDrawerOpen}
+        onToggleOpen={() => setTraceDrawerOpen((v) => !v)}
+        onSimulateBottleneck={handleSimulateBottleneck}
+        simulating={simulatingTrace}
+        lastSpeedupPct={lastSpeedupPct}
+      />
     </div>
   );
 }

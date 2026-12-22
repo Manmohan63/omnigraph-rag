@@ -22,7 +22,18 @@ class EngineSettings:
     """Centralized configuration loaded from environment variables."""
 
     app_name: str = "OmniGraphRAG Engine"
-    app_version: str = "1.2.0"
+    app_version: str = "1.3.0"
+
+    # Sentry AI Agent Observability configuration
+    sentry_dsn: str | None = field(
+        default_factory=lambda: os.getenv("SENTRY_DSN") or None
+    )
+    sentry_environment: str = field(
+        default_factory=lambda: os.getenv("SENTRY_ENVIRONMENT", "production")
+    )
+    sentry_traces_sample_rate: float = field(
+        default_factory=lambda: float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "1.0"))
+    )
 
     # Gemini configuration (optional: triggers local TF-IDF/SVD + deterministic fallback when unset)
     gemini_api_key: str | None = field(
@@ -110,6 +121,10 @@ class EngineSettings:
     @property
     def has_neo4j_uri(self) -> bool:
         return bool(self.neo4j_uri and self.neo4j_uri.strip())
+
+    @property
+    def has_sentry_dsn(self) -> bool:
+        return bool(self.sentry_dsn and self.sentry_dsn.strip())
 
 
 def get_settings() -> EngineSettings:

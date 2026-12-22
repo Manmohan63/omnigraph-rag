@@ -1,7 +1,7 @@
 [project]
 name = "omnigraph-rag-engine"
-version = "1.0.0"
-description = "Verifiable 3-way Hybrid Retrieval (Dense + BM25 + Multi-hop Knowledge Graph) FastAPI Backend"
+version = "1.3.0"
+description = "Verifiable 3-way Hybrid Retrieval (Dense + BM25 + Multi-hop Knowledge Graph) FastAPI Backend with Sentry AI Agent Tracing"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -13,6 +13,8 @@ dependencies = [
     "scikit-learn>=1.5.0",
     "numpy>=1.26.0",
     "networkx>=3.3",
+    "neo4j>=5.20.0",
+    "sentry-sdk>=2.14.0",
     "python-dotenv>=1.0.1",
 ]
 

@@ -657,12 +657,15 @@ class GroundingVerifier:
 
             neighbors.sort(key=lambda item: item[0])
 
-            for _, nbr, rel in neighbors:
+            for _, nbr, rel in neighbors[:18]:
                 nbr_label = str(graph.nodes[nbr].get("label", nbr))
                 next_chain = [*chain, rel, nbr_label]
                 if nbr == dst:
                     return " -> ".join(next_chain), hops + 1
-                if nbr not in visited:
+                if (
+                    nbr not in visited
+                    and str(graph.nodes[nbr].get("entity_type", "")) != "SECTION"
+                ):
                     visited.add(nbr)
                     queue.append((nbr, hops + 1, next_chain))
 
